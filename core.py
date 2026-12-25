@@ -176,8 +176,11 @@ def query_video(collection, user_query: str, history=None, n_results: int = 4):
     `history` is the earlier chat as a list of {"role", "content"} dicts, so
     follow-up questions work like a normal chat.
     """
+    t0 = time.perf_counter()
     search_query = _standalone_question(user_query, history)
+    t1 = time.perf_counter()
     results = collection.query(query_texts=[search_query], n_results=n_results)
+    t2 = time.perf_counter()
 
     context_blocks = []
     for doc, meta in zip(results["documents"][0], results["metadatas"][0]):
@@ -206,5 +209,8 @@ def query_video(collection, user_query: str, history=None, n_results: int = 4):
     """
 
     response = generate_with_retry(prompt)
+    t3 = time.perf_counter()
+    timings = {"rewrite": t1 - t0, "retrieval": t2 - t1,
+               "generation": t3 - t2, "total": t3 - t0}
 
-    return {"llm_answer": response.text, "raw_results": results}
+    return {"llm_answer": response.text, "raw_results": results, "timings": timings}
