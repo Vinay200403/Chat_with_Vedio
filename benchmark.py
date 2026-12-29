@@ -36,7 +36,7 @@ for item in csv.DictReader(open("questions.csv", encoding="utf-8")):
     rows.append({"question": item["question"], "hit": int(hit), "cited": cited,
                  **{k: round(v, 3) for k, v in r["timings"].items()}})
     print(f"{'HIT ' if hit else 'MISS'} {r['timings']['total']:.2f}s  {item['question']}")
-    time.sleep(5)  # stay under free-tier rate limits
+    time.sleep(30)  # stay under free-tier rate limits
 
 if not rows:
     sys.exit("No successful questions.")

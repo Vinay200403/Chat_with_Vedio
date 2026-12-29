@@ -1,28 +1,25 @@
 import os
 import re
 import time
+from types import SimpleNamespace
 
 import chromadb
 from chromadb.utils import embedding_functions
 from dotenv import load_dotenv
-from google import genai
+from groq import Groq
 from youtube_transcript_api import YouTubeTranscriptApi
 
 # Load environment variables from the .env file
 load_dotenv()
 
-api_key = os.getenv("GEMINI_API_KEY")
+api_key = os.getenv("GROQ_API_KEY")
 if not api_key:
-    raise RuntimeError(
-        "GEMINI_API_KEY is missing. Create a .env file next to app.py with: "
-        "GEMINI_API_KEY=your_key_here"
-    )
+    raise RuntimeError("GROQ_API_KEY is missing. Add it to your .env file.")
 
-# Models are configurable through .env so nothing is hardcoded.
-MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
-FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "")  # optional
+MODEL_NAME = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+FALLBACK_MODEL = os.getenv("GROQ_FALLBACK_MODEL", "openai/gpt-oss-120b")
 
-ai_client = genai.Client(api_key=api_key)
+ai_client = Groq(api_key=api_key, timeout=60, max_retries=0)
 
 # Persistent ChromaDB client so vectors are saved locally
 client = chromadb.PersistentClient(path="./chroma_db")
@@ -120,23 +117,29 @@ def index_video_transcript(video_id: str):
     return collection
 
 
-def generate_with_retry(prompt: str, retries: int = 4):
-    """Call Gemini, retrying temporary errors (503/429) and trying a fallback model."""
-    models = [MODEL_NAME] + ([FALLBACK_MODEL] if FALLBACK_MODEL else [])
+def generate_with_retry(prompt: str, retries: int = 3):
+    """Call Groq, retrying busy errors and then trying the fallback model."""
     last_error = None
-    for model in models:
+    for model in filter(None, [MODEL_NAME, FALLBACK_MODEL]):
         for attempt in range(retries):
+            start = time.perf_counter()
             try:
-                return ai_client.models.generate_content(model=model, contents=prompt)
+                r = ai_client.chat.completions.create(
+                    model=model,
+                    messages=[{"role": "user", "content": prompt}],
+                    reasoning_effort="low",  # for gpt-oss models
+                    temperature=0
+                )
+                print(f"[groq] {model}: OK {time.perf_counter() - start:.1f}s", flush=True)
+                return SimpleNamespace(text=r.choices[0].message.content)
             except Exception as e:
                 last_error = e
-                msg = str(e)
-                if "503" in msg or "429" in msg or "UNAVAILABLE" in msg:
-                    time.sleep(2 ** attempt)  # 1s, 2s, 4s, 8s
-                    continue
-                raise
+                print(f"[groq] {model}: FAIL {type(e).__name__}: {str(e)[:150]}", flush=True)
+                if getattr(e, "status_code", None) not in (429, 500, 502, 503):
+                    break
+                if attempt < retries - 1:
+                    time.sleep(2 ** attempt)
     raise last_error
-
 
 def _format_history(history, max_messages: int = 6) -> str:
     """Turn the last few chat messages into plain text for the prompt."""
@@ -150,15 +153,15 @@ def _format_history(history, max_messages: int = 6) -> str:
 
 
 def _standalone_question(user_query: str, history) -> str:
-    """Rewrite a follow-up ("what about the second one?") into a standalone
-    question so the vector search finds the right transcript chunks.
-    Falls back to the original question if anything goes wrong."""
+    """Rewrite a follow-up into a standalone question for the vector search."""
     if not history:
         return user_query
     try:
         prompt = f"""Rewrite the user's latest message as a single standalone question
 that can be understood without the conversation. Keep the original language.
 If it is already standalone, return it unchanged. Return ONLY the question.
+If the user refers to a numbered point, find that number in the last Assistant
+reply and include its title in the question.
 
 Conversation:
 {_format_history(history)}
@@ -179,13 +182,21 @@ def query_video(collection, user_query: str, history=None, n_results: int = 4):
     t0 = time.perf_counter()
     search_query = _standalone_question(user_query, history)
     t1 = time.perf_counter()
-    results = collection.query(query_texts=[search_query], n_results=n_results)
+    print("[search]", search_query, flush=True) 
+    if collection.count() <= 50:  # short video: send the whole transcript
+        data = collection.get()
+        pairs = sorted(zip(data["documents"], data["metadatas"]),
+                       key=lambda p: p[1]["start_seconds"])
+        results = {"documents": [[d for d, _ in pairs]],
+                   "metadatas": [[m for _, m in pairs]]}
+    else:  # long video: retrieve the closest sections
+        results = collection.query(query_texts=[search_query], n_results=n_results)
     t2 = time.perf_counter()
 
     context_blocks = []
     for doc, meta in zip(results["documents"][0], results["metadatas"][0]):
         context_blocks.append(
-            f"Transcript Segment (Timestamp: {meta['start_seconds']}s): {doc}"
+            f'<segment timestamp="{meta["start_seconds"]}s">\n{doc}\n</segment>'
         )
 
     combined_context = "\n\n".join(context_blocks)
@@ -197,9 +208,11 @@ def query_video(collection, user_query: str, history=None, n_results: int = 4):
     Answer using the transcript context below. Use the conversation so far to
     understand follow-up questions. If the context does not contain the answer,
     say so instead of guessing.
+    If only some of the requested items are in the context, list only those. Never add inferred or placeholder items, and do not split one example into several.
 
     CRITICAL INSTRUCTION: You MUST cite the source of your information by appending
     the exact timestamp provided in the context in brackets, like this: [120s].
+    Use the timestamp of the segment where the fact FIRST appears.
     Do not invent timestamps. Only use the timestamps provided in the context blocks below.
 
     {history_block}Context:
@@ -213,4 +226,6 @@ def query_video(collection, user_query: str, history=None, n_results: int = 4):
     timings = {"rewrite": t1 - t0, "retrieval": t2 - t1,
                "generation": t3 - t2, "total": t3 - t0}
 
+    answer = response.text.replace("【", "[").replace("】", "]")
+    
     return {"llm_answer": response.text, "raw_results": results, "timings": timings}
